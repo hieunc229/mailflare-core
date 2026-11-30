@@ -282,6 +282,33 @@ pub async fn fetch_older(ctx: &Context<'_>, account_id: &str, folder: &Folder) -
 	Ok(fetched)
 }
 
+/// Unread messages read per mailbox by `fetch_unread`.
+const UNREAD_LIMIT: u32 = 200;
+
+/// Reads the unread messages of a folder from the server into the store, however old: the store
+/// holds only the newest mail, and the server's unread count includes the rest. Returns how many
+/// rows arrived.
+pub async fn fetch_unread(ctx: &Context<'_>, account_id: &str, folder: &Folder) -> Result<u32> {
+	let targets = match folder {
+		Folder::Starred => return Ok(0),
+		_ => ctx.store.mailbox_ids_for(account_id, folder)?,
+	};
+	let mut fetched = 0;
+	for chunk in targets.chunks(MAILBOXES_PER_REQUEST) {
+		let mut calls = Vec::new();
+		for (index, mailbox) in chunk.iter().enumerate() {
+			calls.extend(query_and_get(ctx, &index.to_string(), json!({ "inMailbox": mailbox, "notKeyword": "$seen" }), 0, UNREAD_LIMIT));
+		}
+		let responses = ctx.call(calls).await?;
+		for (index, mailbox) in chunk.iter().enumerate() {
+			let page = read_page(&responses, &index.to_string(), Some(mailbox))?;
+			fetched += page.rows.len() as u32;
+			ctx.store.upsert_messages(account_id, &page.rows)?;
+		}
+	}
+	Ok(fetched)
+}
+
 fn body_html(email: &Value, parts_key: &str) -> Option<String> {
 	let parts = email[parts_key].as_array()?;
 	let values = &email["bodyValues"];
@@ -298,24 +325,14 @@ fn body_html(email: &Value, parts_key: &str) -> Option<String> {
 	(!html.trim().is_empty()).then_some(html)
 }
 
-pub async fn load_message(ctx: &Context<'_>, account_id: &str, message_id: &str) -> Result<MessageDetail> {
+fn body_properties() -> Vec<&'static str> {
 	let mut properties: Vec<&str> = SUMMARY_PROPERTIES.to_vec();
 	properties.extend(["to", "cc", "replyTo", "htmlBody", "textBody", "attachments", "bodyValues", "messageId", "references"]);
-	let responses = ctx
-		.call(vec![(
-			"Email/get".into(),
-			json!({
-				"accountId": ctx.account(),
-				"ids": [message_id],
-				"properties": properties,
-				"fetchHTMLBodyValues": true,
-				"fetchTextBodyValues": true,
-			}),
-			"b".into(),
-		)])
-		.await?;
-	let get = jmap::response(&responses, "b", "Email/get")?;
-	let email = get["list"].as_array().and_then(|list| list.first()).ok_or_else(|| CoreError::not_found("This message no longer exists"))?;
+	properties
+}
+
+/// Stores an Email object fetched with `body_properties`: its summary row and its cleaned body.
+fn store_email_body(ctx: &Context<'_>, account_id: &str, message_id: &str, email: &Value) -> Result<()> {
 	let current = ctx.store.summary(account_id, message_id)?;
 	let summary = parse_summary(email, current.as_ref().map(|s| s.mailbox_id.as_str())).ok_or_else(|| CoreError::server("Malformed message"))?;
 	ctx.store.upsert_messages(account_id, &[summary])?;
@@ -351,8 +368,70 @@ pub async fn load_message(ctx: &Context<'_>, account_id: &str, message_id: &str)
 			.map(|ids| ids.iter().filter_map(Value::as_str).map(|id| id.trim_matches(['<', '>']).to_string()).collect())
 			.unwrap_or_default(),
 	};
-	ctx.store.save_body(account_id, message_id, &body)?;
+	ctx.store.save_body(account_id, message_id, &body)
+}
+
+pub async fn load_message(ctx: &Context<'_>, account_id: &str, message_id: &str) -> Result<MessageDetail> {
+	let responses = ctx
+		.call(vec![(
+			"Email/get".into(),
+			json!({
+				"accountId": ctx.account(),
+				"ids": [message_id],
+				"properties": body_properties(),
+				"fetchHTMLBodyValues": true,
+				"fetchTextBodyValues": true,
+			}),
+			"b".into(),
+		)])
+		.await?;
+	let get = jmap::response(&responses, "b", "Email/get")?;
+	let email = get["list"].as_array().and_then(|list| list.first()).ok_or_else(|| CoreError::not_found("This message no longer exists"))?;
+	store_email_body(ctx, account_id, message_id, email)?;
 	ctx.store.detail(account_id, message_id)?.ok_or_else(|| CoreError::not_found("This message no longer exists"))
+}
+
+/// Messages whose bodies are fetched per request when reading ahead.
+const PREFETCH_BATCH: usize = 20;
+
+/// Fetches and caches the bodies of `ids` ahead of being opened, a few per request. Returns the ids
+/// that were stored; one the server no longer has is left out.
+pub async fn prefetch_bodies(ctx: &Context<'_>, account_id: &str, ids: &[String]) -> Result<Vec<String>> {
+	let mut stored = Vec::new();
+	for chunk in ids.chunks(PREFETCH_BATCH) {
+		let responses = ctx
+			.call(vec![(
+				"Email/get".into(),
+				json!({
+					"accountId": ctx.account(),
+					"ids": chunk,
+					"properties": body_properties(),
+					"fetchHTMLBodyValues": true,
+					"fetchTextBodyValues": true,
+				}),
+				"p".into(),
+			)])
+			.await?;
+		let get = jmap::response(&responses, "p", "Email/get")?;
+		for email in get["list"].as_array().into_iter().flatten() {
+			let Some(id) = email["id"].as_str() else { continue };
+			if store_email_body(ctx, account_id, id, email).is_ok() {
+				stored.push(id.to_string());
+			}
+		}
+	}
+	Ok(stored)
+}
+
+/// Messages per request when filling the store with older mail in the background.
+pub const BACKFILL_PAGE: u32 = 200;
+
+/// Reads `limit` messages of one mailbox from `position` into the store; returns how many arrived.
+pub async fn backfill_page(ctx: &Context<'_>, account_id: &str, mailbox_id: &str, position: u32, limit: u32) -> Result<u32> {
+	let responses = ctx.call(query_and_get(ctx, "b", json!({ "inMailbox": mailbox_id }), position, limit.min(BACKFILL_PAGE))).await?;
+	let page = read_page(&responses, "b", Some(mailbox_id))?;
+	ctx.store.upsert_messages(account_id, &page.rows)?;
+	Ok(page.rows.len() as u32)
 }
 
 /// The account's current Email state (an `Email/get` for no ids).

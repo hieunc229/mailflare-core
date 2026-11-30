@@ -35,6 +35,8 @@ pub struct ImapContext<'a> {
 	pub email: String,
 	pub config: MailServerConfig,
 	pub auth: imap::Auth,
+	/// Connections kept between quick requests; none for work that wants its own.
+	pub pool: Option<&'a imap::SessionPool>,
 }
 
 impl ImapContext<'_> {
@@ -513,33 +515,98 @@ pub async fn sync_inbox_quick(
 	on_progress: &(dyn Fn() + Sync),
 	on_new: &(dyn Fn(&StoredMessage) + Sync),
 ) -> Result<()> {
-	let started = std::time::Instant::now();
-	let inboxes: Vec<Mailbox> = ctx.store.mailboxes(&ctx.account_id)?.into_iter().filter(|m| m.role.as_deref() == Some("inbox") && m.parent_id.is_some()).collect();
-	if inboxes.is_empty() {
+	if quick_inboxes(ctx)?.is_empty() {
 		return Ok(());
 	}
 	let mut session = ctx.connect().await?;
-	let result = async {
-		for mailbox in &inboxes {
-			// Never announce into an empty store: that is a first sync, not news.
-			let announce = ctx.store.local_count_in_mailbox(&ctx.account_id, &mailbox.id)? > 0;
-			let Some(path) = mailbox_path(&mailbox.id) else { continue };
-			if let Ok(Ok(status)) = with_timeout(session.status(path, "(MESSAGES UNSEEN)")).await {
-				ctx.store.set_mailbox_counts(&ctx.account_id, &mailbox.id, status.exists, status.unseen.unwrap_or(0))?;
-			}
-			for message in sync_folder(ctx, &mut session, mailbox, announce).await? {
-				on_new(&message);
-			}
-			on_progress();
-		}
-		Ok(())
-	}
-	.await;
+	let result = sync_inbox_quick_with(ctx, &mut session, on_progress, on_new).await;
 	let _ = session.logout().await;
+	result
+}
+
+fn quick_inboxes(ctx: &ImapContext<'_>) -> Result<Vec<Mailbox>> {
+	Ok(ctx.store.mailboxes(&ctx.account_id)?.into_iter().filter(|m| m.role.as_deref() == Some("inbox") && m.parent_id.is_some()).collect())
+}
+
+/// `sync_inbox_quick` on a connection the caller owns (the one `idle` waits on).
+pub async fn sync_inbox_quick_with(
+	ctx: &ImapContext<'_>,
+	session: &mut ImapSession,
+	on_progress: &(dyn Fn() + Sync),
+	on_new: &(dyn Fn(&StoredMessage) + Sync),
+) -> Result<()> {
+	let started = std::time::Instant::now();
+	let inboxes = quick_inboxes(ctx)?;
+	for mailbox in &inboxes {
+		// Never announce into an empty store: that is a first sync, not news.
+		let announce = ctx.store.local_count_in_mailbox(&ctx.account_id, &mailbox.id)? > 0;
+		let Some(path) = mailbox_path(&mailbox.id) else { continue };
+		if let Ok(Ok(status)) = with_timeout(session.status(path, "(MESSAGES UNSEEN)")).await {
+			ctx.store.set_mailbox_counts(&ctx.account_id, &mailbox.id, status.exists, status.unseen.unwrap_or(0))?;
+		}
+		for message in sync_folder(ctx, session, mailbox, announce).await? {
+			on_new(&message);
+		}
+		on_progress();
+	}
 	if timing() {
 		eprintln!("[imap-sync] quick inbox sync took {:?}", started.elapsed());
 	}
-	result
+	Ok(())
+}
+
+/// Brings the flags of stored mail older than the synced window up to date, and drops mail the
+/// server no longer has: a message read or deleted in another client is otherwise never looked at
+/// again once it has scrolled out of the newest `WINDOW`. One `UID FETCH (FLAGS)` over the folder.
+pub async fn reconcile_flags(ctx: &ImapContext<'_>, session: &mut ImapSession, mailbox: &str) -> Result<()> {
+	let Some(path) = mailbox_path(mailbox) else { return Ok(()) };
+	// Taken before the server is asked, so mail that arrives meanwhile is never taken for deleted.
+	let local = ctx.store.message_ids_in_mailbox(&ctx.account_id, mailbox)?;
+	if local.is_empty() {
+		return Ok(());
+	}
+	let selected = with_timeout(session.select(path)).await?.map_err(CoreError::from)?;
+	let mut server: HashMap<u32, (bool, bool)> = HashMap::new();
+	let mut low = 1u32;
+	while low <= selected.exists {
+		let high = low.saturating_add(4999).min(selected.exists);
+		let fetched: Vec<_> = with_timeout(async {
+			let stream = session.fetch(format!("{low}:{high}"), "(UID FLAGS)").await?;
+			stream.try_collect::<Vec<_>>().await
+		})
+		.await?
+		.map_err(CoreError::from)?;
+		for fetch in &fetched {
+			let Some(uid) = fetch.uid else { continue };
+			let flags: Vec<Flag<'_>> = fetch.flags().collect();
+			server.insert(uid, (flags.iter().any(|f| matches!(f, Flag::Seen)), flags.iter().any(|f| matches!(f, Flag::Flagged))));
+		}
+		low = high + 1;
+	}
+	let mut changed: Vec<StoredMessage> = Vec::new();
+	let mut gone: Vec<String> = Vec::new();
+	for chunk in local.chunks(500) {
+		for row in ctx.store.stored_messages(&ctx.account_id, chunk)? {
+			let Some((_, uid)) = split_message_id(&row.id) else { continue };
+			match server.get(&uid) {
+				None => gone.push(row.id),
+				Some((seen, flagged)) if *seen != row.seen || *flagged != row.flagged => {
+					let mut row = row;
+					row.seen = *seen;
+					row.flagged = *flagged;
+					changed.push(row);
+				}
+				Some(_) => {}
+			}
+		}
+	}
+	if !changed.is_empty() {
+		ctx.store.upsert_messages(&ctx.account_id, &changed)?;
+	}
+	if !gone.is_empty() {
+		ctx.store.remove_messages(&ctx.account_id, &gone)?;
+	}
+	Ok(())
 }
 
 /// Pages older mail of a folder into the store; returns how many arrived.
@@ -563,6 +630,42 @@ pub async fn fetch_older(ctx: &ImapContext<'_>, folder: &Folder) -> Result<u32> 
 		ctx.store.upsert_messages(&ctx.account_id, &rows)?;
 	}
 	let _ = session.logout().await;
+	Ok(fetched)
+}
+
+/// Unread messages read per folder by `fetch_unread`.
+const UNREAD_LIMIT: usize = 300;
+
+/// Reads the unread messages of a folder from the server into the store, however old: the store
+/// holds only the newest mail, and the server's unread count includes the rest. Messages already
+/// stored have their flags refreshed. Returns how many rows were read.
+pub async fn fetch_unread(ctx: &ImapContext<'_>, folder: &Folder) -> Result<u32> {
+	let targets = match folder {
+		Folder::Starred => return Ok(0),
+		_ => ctx.store.mailbox_ids_for(&ctx.account_id, folder)?,
+	};
+	if targets.is_empty() {
+		return Ok(0);
+	}
+	let mut session = ctx.connect().await?;
+	let mut fetched = 0;
+	let result: Result<()> = async {
+		for mailbox in &targets {
+			let Some(path) = mailbox_path(mailbox) else { continue };
+			with_timeout(session.select(path)).await?.map_err(CoreError::from)?;
+			let found = with_timeout(session.uid_search("UNSEEN")).await?.map_err(CoreError::from)?;
+			let mut uids: Vec<u32> = found.into_iter().collect();
+			uids.sort_unstable_by(|a, b| b.cmp(a));
+			uids.truncate(UNREAD_LIMIT);
+			let rows = fetch_summaries(&mut session, mailbox, &uids).await?;
+			fetched += rows.len() as u32;
+			ctx.store.upsert_messages(&ctx.account_id, &rows)?;
+		}
+		Ok(())
+	}
+	.await;
+	let _ = session.logout().await;
+	result?;
 	Ok(fetched)
 }
 
@@ -603,11 +706,9 @@ pub async fn search_server(ctx: &ImapContext<'_>, query: &str, limit: u32) -> Re
 	Ok(results)
 }
 
-/// The raw message for `id`, fetched with its own connection.
-pub async fn fetch_raw(ctx: &ImapContext<'_>, id: &str) -> Result<Vec<u8>> {
-	let (mailbox, uid) = split_message_id(id).ok_or_else(|| CoreError::not_found("This message no longer exists"))?;
-	let path = mailbox_path(mailbox).ok_or_else(|| CoreError::not_found("This message no longer exists"))?;
-	let mut session = ctx.connect().await?;
+/// `UID FETCH` of one whole message on the selected-by-this-call folder; `None` when the server
+/// returned nothing for it.
+async fn fetch_raw_on(session: &mut ImapSession, path: &str, uid: u32) -> Result<Option<Vec<u8>>> {
 	with_timeout(session.select(path)).await?.map_err(CoreError::from)?;
 	let fetched: Vec<_> = with_timeout(async {
 		let stream = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await?;
@@ -615,11 +716,101 @@ pub async fn fetch_raw(ctx: &ImapContext<'_>, id: &str) -> Result<Vec<u8>> {
 	})
 	.await?
 	.map_err(CoreError::from)?;
-	let _ = session.logout().await;
-	fetched
-		.iter()
-		.find_map(|f| f.body().map(<[u8]>::to_vec))
-		.ok_or_else(|| CoreError::not_found("This message no longer exists"))
+	Ok(fetched.iter().find_map(|f| f.body().map(<[u8]>::to_vec)))
+}
+
+/// The raw message for `id`. A pooled connection is tried first and a fresh one when it has gone
+/// stale; the connection that worked goes back to the pool.
+pub async fn fetch_raw(ctx: &ImapContext<'_>, id: &str) -> Result<Vec<u8>> {
+	let gone = || CoreError::not_found("This message no longer exists");
+	let (mailbox, uid) = split_message_id(id).ok_or_else(gone)?;
+	let path = mailbox_path(mailbox).ok_or_else(gone)?;
+	if let Some(mut pooled) = ctx.pool.and_then(|pool| pool.take(&ctx.account_id)) {
+		if let Ok(found) = fetch_raw_on(&mut pooled, path, uid).await {
+			if let Some(pool) = ctx.pool {
+				pool.put(&ctx.account_id, pooled);
+			}
+			return found.ok_or_else(gone);
+		}
+	}
+	let mut session = ctx.connect().await?;
+	let found = fetch_raw_on(&mut session, path, uid).await;
+	match (&found, ctx.pool) {
+		(Ok(_), Some(pool)) => pool.put(&ctx.account_id, session),
+		_ => {
+			let _ = session.logout().await;
+		}
+	}
+	found?.ok_or_else(gone)
+}
+
+/// Fetches and caches the bodies of `ids` ahead of being opened, a few at a time on one connection.
+/// Returns the ids that were stored.
+pub async fn prefetch_bodies(ctx: &ImapContext<'_>, ids: &[String]) -> Result<Vec<String>> {
+	let mut by_mailbox: std::collections::BTreeMap<&str, Vec<u32>> = std::collections::BTreeMap::new();
+	for id in ids {
+		if let Some((mailbox, uid)) = split_message_id(id) {
+			by_mailbox.entry(mailbox).or_default().push(uid);
+		}
+	}
+	if by_mailbox.is_empty() {
+		return Ok(vec![]);
+	}
+	let mut session = match ctx.pool.and_then(|pool| pool.take(&ctx.account_id)) {
+		Some(session) => session,
+		None => ctx.connect().await?,
+	};
+	let mut stored = Vec::new();
+	let result: Result<()> = async {
+		for (mailbox, uids) in &by_mailbox {
+			let Some(path) = mailbox_path(mailbox) else { continue };
+			with_timeout(session.select(path)).await?.map_err(CoreError::from)?;
+			for chunk in uids.chunks(10) {
+				let set = chunk.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+				let fetched: Vec<_> = with_timeout(async {
+					let stream = session.uid_fetch(&set, "(UID BODY.PEEK[])").await?;
+					stream.try_collect::<Vec<_>>().await
+				})
+				.await?
+				.map_err(CoreError::from)?;
+				for fetch in &fetched {
+					let (Some(uid), Some(raw)) = (fetch.uid, fetch.body()) else { continue };
+					let id = message_id(mailbox, uid);
+					if store_raw(ctx, &id, raw).is_ok() {
+						stored.push(id);
+					}
+				}
+			}
+		}
+		Ok(())
+	}
+	.await;
+	match (&result, ctx.pool) {
+		(Ok(()), Some(pool)) => pool.put(&ctx.account_id, session),
+		_ => {
+			let _ = session.logout().await;
+		}
+	}
+	result?;
+	Ok(stored)
+}
+
+/// Messages per request when filling the store with older mail in the background.
+pub const BACKFILL_PAGE: u32 = 200;
+
+/// Reads the next `limit` older messages of one folder, after those already stored, on a
+/// connection the caller keeps for the whole run. Returns how many arrived.
+pub async fn backfill_page(ctx: &ImapContext<'_>, session: &mut ImapSession, mailbox: &str, limit: u32) -> Result<u32> {
+	let Some(path) = mailbox_path(mailbox) else { return Ok(0) };
+	let selected = with_timeout(session.select(path)).await?.map_err(CoreError::from)?;
+	let skip = ctx.store.local_count_in_mailbox(&ctx.account_id, mailbox)?;
+	if skip >= selected.exists {
+		return Ok(0);
+	}
+	let page = newest_uids(session, selected.exists, skip, limit.min(BACKFILL_PAGE)).await?;
+	let rows = fetch_summaries(session, mailbox, &page).await?;
+	ctx.store.upsert_messages(&ctx.account_id, &rows)?;
+	Ok(rows.len() as u32)
 }
 
 fn strip_brackets(id: &str) -> String {
@@ -651,9 +842,9 @@ fn inline_cids(html: String, message: &mail_parser::Message<'_>) -> (String, Has
 	(html, inlined)
 }
 
-pub async fn load_message(ctx: &ImapContext<'_>, id: &str) -> Result<MessageDetail> {
-	let raw = fetch_raw(ctx, id).await?;
-	let message = MessageParser::default().parse(&raw).ok_or_else(|| CoreError::server("Couldn't read this message"))?;
+/// Parses, cleans and caches a raw message as the body of `id`.
+fn store_raw(ctx: &ImapContext<'_>, id: &str, raw: &[u8]) -> Result<()> {
+	let message = MessageParser::default().parse(raw).ok_or_else(|| CoreError::server("Couldn't read this message"))?;
 	let body = message
 		.body_html(0)
 		.map(|h| h.to_string())
@@ -685,7 +876,12 @@ pub async fn load_message(ctx: &ImapContext<'_>, id: &str) -> Result<MessageDeta
 		message_id: message.message_id().map(strip_brackets),
 		references: message.references().as_text_list().map(|l| l.iter().map(|s| strip_brackets(s)).collect()).unwrap_or_default(),
 	};
-	ctx.store.save_body(&ctx.account_id, id, &stored)?;
+	ctx.store.save_body(&ctx.account_id, id, &stored)
+}
+
+pub async fn load_message(ctx: &ImapContext<'_>, id: &str) -> Result<MessageDetail> {
+	let raw = fetch_raw(ctx, id).await?;
+	store_raw(ctx, id, &raw)?;
 	ctx.store.detail(&ctx.account_id, id)?.ok_or_else(|| CoreError::not_found("This message no longer exists"))
 }
 

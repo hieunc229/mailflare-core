@@ -1024,6 +1024,12 @@ public protocol MailCoreProtocol: AnyObject, Sendable {
     func fetchOlder(accountId: String, folder: Folder) async throws  -> UInt32
     
     /**
+     * Reads the folder's unread messages from the server into the store, however old they are,
+     * so a list of unread mail matches the unread count. Returns how many rows were read.
+     */
+    func fetchUnread(accountId: String, folder: Folder) async throws  -> UInt32
+    
+    /**
      * Retries queued actions, e.g. when connectivity returns.
      */
     func flushActions(accountId: String) 
@@ -1066,6 +1072,12 @@ public protocol MailCoreProtocol: AnyObject, Sendable {
     func outbox(accountId: String) throws  -> [OutboxItem]
     
     func pendingActionCount(accountId: String) throws  -> UInt32
+    
+    /**
+     * Caches the bodies of these messages (those of a list the reader is moving through) so opening
+     * them does not wait for the network. Messages whose body is cached are skipped.
+     */
+    func prefetchBodies(accountId: String, messageIds: [String]) async throws 
     
     /**
      * Registers this device's APNs token for new-mail pushes.
@@ -1115,6 +1127,12 @@ public protocol MailCoreProtocol: AnyObject, Sendable {
     
     func setListener(listener: CoreListener?) 
     
+    /**
+     * How many messages of each folder to keep on this device (at least the newest 50). Folders
+     * are filled toward it in the background after each sync; a lower value keeps what is stored.
+     */
+    func setOfflineDepth(depth: UInt32) 
+    
     func setSeen(accountId: String, messageIds: [String], seen: Bool) throws 
     
     /**
@@ -1153,6 +1171,17 @@ public protocol MailCoreProtocol: AnyObject, Sendable {
     func signOut(accountId: String) throws 
     
     /**
+     * Keeps an IMAP account's inbox up to date as mail arrives (IMAP IDLE), announcing it with the
+     * usual events. Returns whether the account can be pushed; JMAP accounts cannot, and are polled.
+     */
+    func startPush(accountId: String)  -> Bool
+    
+    /**
+     * Stops the push of an account (signed out, or the app is quitting).
+     */
+    func stopPush(accountId: String) 
+    
+    /**
      * Known correspondents matching `prefix`, for the recipient fields.
      */
     func suggestContacts(accountId: String, prefix: String, limit: UInt32) throws  -> [EmailAddress]
@@ -1169,6 +1198,12 @@ public protocol MailCoreProtocol: AnyObject, Sendable {
      * Unread count as the server reports it, adjusted for local actions.
      */
     func unreadCount(accountId: String, folder: Folder) throws  -> UInt32
+    
+    /**
+     * Unread messages of a folder held locally, newest first. Mail the store does not hold yet is
+     * brought in by `fetch_unread`.
+     */
+    func unreadMessages(accountId: String, folder: Folder, limit: UInt32) throws  -> [MessageSummary]
     
     func unregisterPush(accountId: String) async throws 
     
@@ -1436,6 +1471,27 @@ open func fetchOlder(accountId: String, folder: Folder)async throws  -> UInt32  
 }
     
     /**
+     * Reads the folder's unread messages from the server into the store, however old they are,
+     * so a list of unread mail matches the unread count. Returns how many rows were read.
+     */
+open func fetchUnread(accountId: String, folder: Folder)async throws  -> UInt32  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_mailflare_core_fn_method_mailcore_fetch_unread(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(accountId),FfiConverterTypeFolder_lower(folder)
+                )
+            },
+            pollFunc: ffi_mailflare_core_rust_future_poll_u32,
+            completeFunc: ffi_mailflare_core_rust_future_complete_u32,
+            freeFunc: ffi_mailflare_core_rust_future_free_u32,
+            liftFunc: FfiConverterUInt32.lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+    /**
      * Retries queued actions, e.g. when connectivity returns.
      */
 open func flushActions(accountId: String)  {try! rustCall() {
@@ -1558,6 +1614,27 @@ open func pendingActionCount(accountId: String)throws  -> UInt32  {
         FfiConverterString.lower(accountId),$0
     )
 })
+}
+    
+    /**
+     * Caches the bodies of these messages (those of a list the reader is moving through) so opening
+     * them does not wait for the network. Messages whose body is cached are skipped.
+     */
+open func prefetchBodies(accountId: String, messageIds: [String])async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_mailflare_core_fn_method_mailcore_prefetch_bodies(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(accountId),FfiConverterSequenceString.lower(messageIds)
+                )
+            },
+            pollFunc: ffi_mailflare_core_rust_future_poll_void,
+            completeFunc: ffi_mailflare_core_rust_future_complete_void,
+            freeFunc: ffi_mailflare_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
 }
     
     /**
@@ -1700,6 +1777,17 @@ open func setListener(listener: CoreListener?)  {try! rustCall() {
 }
 }
     
+    /**
+     * How many messages of each folder to keep on this device (at least the newest 50). Folders
+     * are filled toward it in the background after each sync; a lower value keeps what is stored.
+     */
+open func setOfflineDepth(depth: UInt32)  {try! rustCall() {
+    uniffi_mailflare_core_fn_method_mailcore_set_offline_depth(self.uniffiClonePointer(),
+        FfiConverterUInt32.lower(depth),$0
+    )
+}
+}
+    
 open func setSeen(accountId: String, messageIds: [String], seen: Bool)throws   {try rustCallWithError(FfiConverterTypeCoreError_lift) {
     uniffi_mailflare_core_fn_method_mailcore_set_seen(self.uniffiClonePointer(),
         FfiConverterString.lower(accountId),
@@ -1810,6 +1898,28 @@ open func signOut(accountId: String)throws   {try rustCallWithError(FfiConverter
 }
     
     /**
+     * Keeps an IMAP account's inbox up to date as mail arrives (IMAP IDLE), announcing it with the
+     * usual events. Returns whether the account can be pushed; JMAP accounts cannot, and are polled.
+     */
+open func startPush(accountId: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_mailflare_core_fn_method_mailcore_start_push(self.uniffiClonePointer(),
+        FfiConverterString.lower(accountId),$0
+    )
+})
+}
+    
+    /**
+     * Stops the push of an account (signed out, or the app is quitting).
+     */
+open func stopPush(accountId: String)  {try! rustCall() {
+    uniffi_mailflare_core_fn_method_mailcore_stop_push(self.uniffiClonePointer(),
+        FfiConverterString.lower(accountId),$0
+    )
+}
+}
+    
+    /**
      * Known correspondents matching `prefix`, for the recipient fields.
      */
 open func suggestContacts(accountId: String, prefix: String, limit: UInt32)throws  -> [EmailAddress]  {
@@ -1868,6 +1978,20 @@ open func unreadCount(accountId: String, folder: Folder)throws  -> UInt32  {
     uniffi_mailflare_core_fn_method_mailcore_unread_count(self.uniffiClonePointer(),
         FfiConverterString.lower(accountId),
         FfiConverterTypeFolder_lower(folder),$0
+    )
+})
+}
+    
+    /**
+     * Unread messages of a folder held locally, newest first. Mail the store does not hold yet is
+     * brought in by `fetch_unread`.
+     */
+open func unreadMessages(accountId: String, folder: Folder, limit: UInt32)throws  -> [MessageSummary]  {
+    return try  FfiConverterSequenceTypeMessageSummary.lift(try rustCallWithError(FfiConverterTypeCoreError_lift) {
+    uniffi_mailflare_core_fn_method_mailcore_unread_messages(self.uniffiClonePointer(),
+        FfiConverterString.lower(accountId),
+        FfiConverterTypeFolder_lower(folder),
+        FfiConverterUInt32.lower(limit),$0
     )
 })
 }
@@ -5117,6 +5241,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mailflare_core_checksum_method_mailcore_fetch_older() != 41142) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_mailflare_core_checksum_method_mailcore_fetch_unread() != 55928) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_mailflare_core_checksum_method_mailcore_flush_actions() != 32230) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -5150,6 +5277,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mailflare_core_checksum_method_mailcore_pending_action_count() != 40755) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_mailflare_core_checksum_method_mailcore_prefetch_bodies() != 54694) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_mailflare_core_checksum_method_mailcore_register_push() != 22974) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -5180,6 +5310,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mailflare_core_checksum_method_mailcore_set_listener() != 45031) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_mailflare_core_checksum_method_mailcore_set_offline_depth() != 47583) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_mailflare_core_checksum_method_mailcore_set_seen() != 55775) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -5198,6 +5331,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mailflare_core_checksum_method_mailcore_sign_out() != 34644) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_mailflare_core_checksum_method_mailcore_start_push() != 32459) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mailflare_core_checksum_method_mailcore_stop_push() != 34940) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_mailflare_core_checksum_method_mailcore_suggest_contacts() != 46853) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -5208,6 +5347,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mailflare_core_checksum_method_mailcore_unread_count() != 24168) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mailflare_core_checksum_method_mailcore_unread_messages() != 1603) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mailflare_core_checksum_method_mailcore_unregister_push() != 15814) {

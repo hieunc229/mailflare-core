@@ -7,6 +7,7 @@ mod compose;
 mod device;
 mod error;
 mod folders;
+mod idle;
 mod jmap;
 mod sanitize;
 mod store;
@@ -16,8 +17,9 @@ mod smtp;
 mod sync;
 mod types;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -66,7 +68,24 @@ struct Inner {
 	listener: Mutex<Option<Arc<dyn CoreListener>>>,
 	/// One sync or flush at a time per account.
 	locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+	/// Logged-in IMAP connections kept for the next message to open.
+	pool: imap::SessionPool,
+	/// The IMAP IDLE watcher of each account that has push on.
+	push: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+	/// Accounts whose background upkeep (reading ahead, filling the store) is running.
+	upkeep: Mutex<HashSet<String>>,
+	/// Messages the server would not give a body for, so reading ahead does not ask again.
+	body_misses: Mutex<HashSet<String>>,
+	/// How many messages of each folder are kept on this device.
+	offline_depth: AtomicU32,
+	/// When each IMAP folder's older mail was last compared with the server.
+	reconciled: Mutex<HashMap<String, std::time::Instant>>,
 }
+
+/// Messages per folder kept on the device unless the app says otherwise.
+const DEFAULT_OFFLINE_DEPTH: u32 = 1000;
+/// Newest inbox bodies read ahead after each sync.
+const READ_AHEAD: u32 = 100;
 
 impl Inner {
 	fn emit(&self, event: CoreEvent) {
@@ -113,7 +132,7 @@ impl Inner {
 		} else {
 			imap::Auth::Password(secret)
 		};
-		Ok(imap::sync::ImapContext { account_id: account_id.to_string(), store: &self.store, email, config, auth })
+		Ok(imap::sync::ImapContext { account_id: account_id.to_string(), store: &self.store, email, config, auth, pool: Some(&self.pool) })
 	}
 
 	async fn fresh_access_token(&self, account_id: &str, raw: &str) -> Result<String> {
@@ -243,6 +262,155 @@ impl Inner {
 			error: result.as_ref().err().map(|e: &CoreError| e.to_string()),
 		});
 		result
+	}
+
+	/// A sync of the inbox on the connection `idle` waits on, announced like a poll's.
+	async fn idle_sync(&self, account_id: &str, ctx: &imap::sync::ImapContext<'_>, session: &mut imap::ImapSession) -> Result<()> {
+		let lock = self.lock_for(account_id);
+		let _guard = lock.lock().await;
+		let progress = || self.emit(CoreEvent::MessagesChanged { account_id: account_id.to_string() });
+		let account = account_id.to_string();
+		let announce = |message: &store::StoredMessage| {
+			let from = if message.from_name.trim().is_empty() { message.from_email.clone() } else { message.from_name.clone() };
+			self.emit(CoreEvent::NewMail { account_id: account.clone(), message_id: message.id.clone(), from, subject: message.subject.clone() });
+		};
+		let result = imap::sync::sync_inbox_quick_with(ctx, session, &progress, &announce).await;
+		self.emit(CoreEvent::SyncFinished {
+			account_id: account_id.to_string(),
+			error: result.as_ref().err().map(|e: &CoreError| e.to_string()),
+		});
+		result
+	}
+
+	/// Fetches and caches the bodies of `ids` that are not cached yet.
+	async fn read_ahead(&self, account_id: &str, ids: Vec<String>) -> Result<()> {
+		let wanted: Vec<String> = ids.into_iter().filter(|id| !self.store.has_body(account_id, id).unwrap_or(false)).collect();
+		if wanted.is_empty() {
+			return Ok(());
+		}
+		let stored = if self.is_imap(account_id)? {
+			imap::sync::prefetch_bodies(&self.imap_context(account_id).await?, &wanted).await?
+		} else {
+			sync::prefetch_bodies(&self.context(account_id)?, account_id, &wanted).await?
+		};
+		let mut misses = self.body_misses.lock().unwrap_or_else(|e| e.into_inner());
+		for id in wanted {
+			if !stored.contains(&id) {
+				misses.insert(id);
+			}
+		}
+		Ok(())
+	}
+
+	/// Caches the newest inbox bodies so opening one reads the store, not the network.
+	async fn read_ahead_recent(&self, account_id: &str) -> Result<()> {
+		let missing = self.store.ids_missing_body(account_id, READ_AHEAD * 3)?;
+		let ids: Vec<String> = {
+			let misses = self.body_misses.lock().unwrap_or_else(|e| e.into_inner());
+			missing.into_iter().filter(|id| !misses.contains(id)).take(READ_AHEAD as usize).collect()
+		};
+		for chunk in ids.chunks(20) {
+			self.read_ahead(account_id, chunk.to_vec()).await?;
+		}
+		Ok(())
+	}
+
+	/// Pages older mail into the store until each folder holds `offline_depth` messages (or all it
+	/// has), inboxes first. One page per turn of the account's lock, so a sync or an action is never
+	/// kept waiting for long.
+	async fn fill_store(&self, account_id: &str) -> Result<()> {
+		let imap = self.is_imap(account_id)?;
+		let mut folders: Vec<Mailbox> = self
+			.store
+			.mailboxes(account_id)?
+			.into_iter()
+			.filter(|m| if imap { m.parent_id.is_some() } else { m.role.is_some() || m.parent_id.is_some() })
+			.filter(|m| !matches!(m.role.as_deref(), Some("trash") | Some("junk") | Some("drafts")))
+			.collect();
+		folders.sort_by_key(|m| (m.role.as_deref() != Some("inbox"), m.role.as_deref() == Some("archive"), m.sort_order));
+		let mut session: Option<imap::ImapSession> = None;
+		for folder in folders {
+			let mut previous: Option<u32> = None;
+			loop {
+				let depth = self.offline_depth.load(Ordering::Relaxed);
+				let local = self.store.local_count_in_mailbox(account_id, &folder.id)?;
+				// A page that added nothing new (rows it returned were already stored) would repeat forever.
+				if previous.is_some_and(|before| local <= before) {
+					break;
+				}
+				previous = Some(local);
+				// A JMAP server counts every folder, so zero means empty and there is nothing to ask for.
+				// IMAP reports zero when a folder's status is unknown too, so such a folder is still read.
+				let counted = !imap || folder.total_emails > 0;
+				if local >= depth || (counted && local >= folder.total_emails) {
+					break;
+				}
+				let want = (depth - local).min(sync::BACKFILL_PAGE);
+				let lock = self.lock_for(account_id);
+				let guard = lock.lock().await;
+				let got = if imap {
+					let ctx = self.imap_context(account_id).await?;
+					if session.is_none() {
+						session = Some(ctx.connect().await?);
+					}
+					let result = imap::sync::backfill_page(&ctx, session.as_mut().expect("connected above"), &folder.id, want).await;
+					if result.is_err() {
+						session = None;
+					}
+					result?
+				} else {
+					sync::backfill_page(&self.context(account_id)?, account_id, &folder.id, local, want).await?
+				};
+				drop(guard);
+				if got == 0 {
+					break;
+				}
+				self.emit(CoreEvent::MessagesChanged { account_id: account_id.to_string() });
+				tokio::time::sleep(Duration::from_millis(150)).await;
+			}
+			if imap && self.reconcile_due(account_id, &folder.id) && self.store.local_count_in_mailbox(account_id, &folder.id)? > sync::WINDOW {
+				let ctx = self.imap_context(account_id).await?;
+				if session.is_none() {
+					session = Some(ctx.connect().await?);
+				}
+				match imap::sync::reconcile_flags(&ctx, session.as_mut().expect("connected above"), &folder.id).await {
+					Ok(()) => self.emit(CoreEvent::MessagesChanged { account_id: account_id.to_string() }),
+					Err(_) => session = None,
+				}
+			}
+		}
+		if let Some(mut session) = session {
+			let _ = session.logout().await;
+		}
+		Ok(())
+	}
+
+	/// Whether a folder's older mail is due for a comparison with the server (at most every 15
+	/// minutes); marks it done.
+	fn reconcile_due(&self, account_id: &str, folder_id: &str) -> bool {
+		let mut seen = self.reconciled.lock().unwrap_or_else(|e| e.into_inner());
+		let key = format!("{account_id}\n{folder_id}");
+		let due = seen.get(&key).is_none_or(|at| at.elapsed() > Duration::from_secs(15 * 60));
+		if due {
+			seen.insert(key, std::time::Instant::now());
+		}
+		due
+	}
+
+	/// Background upkeep after a sync: read the newest bodies ahead, then fill the store with older
+	/// mail. One run per account at a time; a run already going covers the request. Call from within
+	/// the core's runtime.
+	fn start_upkeep(self: &Arc<Self>, account_id: &str) {
+		if !self.upkeep.lock().unwrap_or_else(|e| e.into_inner()).insert(account_id.to_string()) {
+			return;
+		}
+		let inner = self.clone();
+		let account_id = account_id.to_string();
+		tokio::spawn(async move {
+			let _ = inner.read_ahead_recent(&account_id).await;
+			let _ = inner.fill_store(&account_id).await;
+			inner.upkeep.lock().unwrap_or_else(|e| e.into_inner()).remove(&account_id);
+		});
 	}
 
 	/// Verifies `secret` against the first session URL that answers and stores the account.
@@ -384,6 +552,12 @@ impl MailCore {
 				credentials,
 				listener: Mutex::new(None),
 				locks: Mutex::new(HashMap::new()),
+				pool: imap::SessionPool::default(),
+				push: Mutex::new(HashMap::new()),
+				upkeep: Mutex::new(HashSet::new()),
+				body_misses: Mutex::new(HashSet::new()),
+				offline_depth: AtomicU32::new(DEFAULT_OFFLINE_DEPTH),
+				reconciled: Mutex::new(HashMap::new()),
 			}),
 			runtime,
 		}))
@@ -531,6 +705,7 @@ impl MailCore {
 	/// A device key from a password sign-in is also revoked on the server
 	/// (best effort; the local data goes regardless).
 	pub fn sign_out(&self, account_id: String) -> Result<()> {
+		self.stop_push(account_id.clone());
 		if self.inner.store.auth_kind(&account_id)? == "device" {
 			if let (Ok(endpoint), Some(secret)) = (self.inner.store.endpoint(&account_id), self.inner.credentials.load(account_id.clone())) {
 				let http = self.inner.http.clone();
@@ -659,6 +834,12 @@ impl MailCore {
 		self.inner.store.messages(&account_id, &folder, offset, limit.min(500))
 	}
 
+	/// Unread messages of a folder held locally, newest first. Mail the store does not hold yet is
+	/// brought in by `fetch_unread`.
+	pub fn unread_messages(&self, account_id: String, folder: Folder, limit: u32) -> Result<Vec<MessageSummary>> {
+		self.inner.store.unread_messages(&account_id, &folder, limit.min(1000))
+	}
+
 	/// Messages of the folder held locally.
 	pub fn message_count(&self, account_id: String, folder: Folder) -> Result<u32> {
 		self.inner.store.count(&account_id, &folder, false)
@@ -675,18 +856,88 @@ impl MailCore {
 	}
 
 	pub async fn sync(&self, account_id: String) -> Result<()> {
-		self.run(move |inner| async move { inner.sync(&account_id).await }).await
+		self.run(move |inner| async move {
+			let result = inner.sync(&account_id).await;
+			if result.is_ok() {
+				inner.start_upkeep(&account_id);
+			}
+			result
+		})
+		.await
 	}
 
 	/// A cheap refresh for background wake-ups: IMAP accounts sync only their
 	/// inbox on one connection; other accounts use their normal delta sync.
 	pub async fn sync_quick(&self, account_id: String) -> Result<()> {
 		self.run(move |inner| async move {
-			if inner.is_imap(&account_id)? {
+			let result = if inner.is_imap(&account_id)? {
 				inner.sync_quick_imap(&account_id).await
 			} else {
 				inner.sync(&account_id).await
+			};
+			if result.is_ok() {
+				inner.start_upkeep(&account_id);
 			}
+			result
+		})
+		.await
+	}
+
+	/// How many messages of each folder to keep on this device (at least the newest 50). Folders
+	/// are filled toward it in the background after each sync; a lower value keeps what is stored.
+	pub fn set_offline_depth(&self, depth: u32) {
+		self.inner.offline_depth.store(depth.max(sync::WINDOW), Ordering::Relaxed);
+		let _runtime = self.runtime.enter();
+		for account in self.inner.store.accounts().unwrap_or_default() {
+			self.inner.start_upkeep(&account.id);
+		}
+	}
+
+	/// Caches the bodies of these messages (those of a list the reader is moving through) so opening
+	/// them does not wait for the network. Messages whose body is cached are skipped.
+	pub async fn prefetch_bodies(&self, account_id: String, message_ids: Vec<String>) -> Result<()> {
+		self.run(move |inner| async move { inner.read_ahead(&account_id, message_ids).await }).await
+	}
+
+	/// Keeps an IMAP account's inbox up to date as mail arrives (IMAP IDLE), announcing it with the
+	/// usual events. Returns whether the account can be pushed; JMAP accounts cannot, and are polled.
+	pub fn start_push(&self, account_id: String) -> bool {
+		if !self.inner.is_imap(&account_id).unwrap_or(false) {
+			return false;
+		}
+		let mut watchers = self.inner.push.lock().unwrap_or_else(|e| e.into_inner());
+		if watchers.get(&account_id).is_some_and(|task| !task.is_finished()) {
+			return true;
+		}
+		let task = self.runtime.spawn(idle::watch(self.inner.clone(), account_id.clone()));
+		watchers.insert(account_id, task);
+		true
+	}
+
+	/// Stops the push of an account (signed out, or the app is quitting).
+	pub fn stop_push(&self, account_id: String) {
+		if let Some(task) = self.inner.push.lock().unwrap_or_else(|e| e.into_inner()).remove(&account_id) {
+			task.abort();
+		}
+		self.inner.pool.forget(&account_id);
+	}
+
+	/// Reads the folder's unread messages from the server into the store, however old they are,
+	/// so a list of unread mail matches the unread count. Returns how many rows were read.
+	pub async fn fetch_unread(&self, account_id: String, folder: Folder) -> Result<u32> {
+		self.run(move |inner| async move {
+			let lock = inner.lock_for(&account_id);
+			let _guard = lock.lock().await;
+			let count = if inner.is_imap(&account_id)? {
+				imap::sync::fetch_unread(&inner.imap_context(&account_id).await?, &folder).await?
+			} else {
+				let ctx = inner.context(&account_id)?;
+				sync::fetch_unread(&ctx, &account_id, &folder).await?
+			};
+			if count > 0 {
+				inner.emit(CoreEvent::MessagesChanged { account_id: account_id.clone() });
+			}
+			Ok(count)
 		})
 		.await
 	}

@@ -2,8 +2,11 @@
 //! JMAP backend fills, and the queued actions replayed over IMAP. Sending goes
 //! through `smtp`.
 //!
-//! Every operation opens its own connection: mobile networks drop idle sockets,
-//! and a fresh login is cheap next to the work done on it.
+//! Operations open their own connection: mobile networks drop idle sockets, and a fresh login is
+//! cheap next to the work done on it. Opening a message is the exception, which is waited on: the
+//! connection it used is kept briefly in a `SessionPool`, so reading through a folder does not
+//! connect, secure and log in for every message. `idle` holds one connection per account open for
+//! push.
 
 pub mod actions;
 pub mod sync;
@@ -54,6 +57,33 @@ impl async_imap::Authenticator for XOAuth2 {
 }
 
 pub type ImapSession = Session<Box<dyn Stream>>;
+
+/// How long a connection waits in the pool. Servers drop idle logins after a few minutes at the least.
+const POOLED_SESSION_TTL: Duration = Duration::from_secs(150);
+
+/// One idle logged-in connection per account, for the next quick request.
+#[derive(Default)]
+pub struct SessionPool {
+	sessions: std::sync::Mutex<std::collections::HashMap<String, (ImapSession, std::time::Instant)>>,
+}
+
+impl SessionPool {
+	/// The pooled connection of an account, unless it has waited too long to be trusted.
+	pub fn take(&self, account_id: &str) -> Option<ImapSession> {
+		let (session, since) = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(account_id)?;
+		(since.elapsed() < POOLED_SESSION_TTL).then_some(session)
+	}
+
+	/// Keeps a healthy connection for the next request, dropping the one it replaces.
+	pub fn put(&self, account_id: &str, session: ImapSession) {
+		self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(account_id.to_string(), (session, std::time::Instant::now()));
+	}
+
+	/// Drops an account's connection, when it is signed out.
+	pub fn forget(&self, account_id: &str) {
+		self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(account_id);
+	}
+}
 
 /// Runs a network future under the command timeout.
 pub async fn with_timeout<T>(future: impl std::future::Future<Output = T>) -> Result<T> {

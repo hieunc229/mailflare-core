@@ -10,7 +10,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use crate::error::Result;
 use crate::types::{Account, Attachment, EmailAddress, Folder, Identity, Mailbox, MessageDetail, MessageSummary};
 
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE accounts (
@@ -135,6 +135,31 @@ CREATE TABLE summaries (
 	FOREIGN KEY (account_id, id) REFERENCES messages (account_id, id) ON DELETE CASCADE
 );
 "#;
+
+// Full text of cached bodies, searched together with `messages_fts`. A plain (not external-content)
+// table: bodies are stored as sanitized HTML, so the indexed text is derived and kept here. Rows
+// share `messages.pk` as their rowid and go when either the message or its body does.
+const SCHEMA_V8: &str = r#"
+CREATE VIRTUAL TABLE bodies_fts USING fts5 (
+	text,
+	tokenize = 'unicode61 remove_diacritics 2',
+	prefix = '2 3'
+);
+CREATE TRIGGER bodies_fts_message_delete AFTER DELETE ON messages BEGIN
+	DELETE FROM bodies_fts WHERE rowid = old.pk;
+END;
+CREATE TRIGGER bodies_fts_body_delete AFTER DELETE ON bodies BEGIN
+	DELETE FROM bodies_fts WHERE rowid = (SELECT pk FROM messages WHERE account_id = old.account_id AND id = old.id);
+END;
+"#;
+
+/// Bodies are indexed up to this many characters each.
+const INDEXED_BODY_CHARS: usize = 100_000;
+
+/// The text of a sanitized HTML body that full-text search looks at.
+fn index_text(html: &str) -> String {
+	crate::compose::html_to_text(html).chars().take(INDEXED_BODY_CHARS).collect()
+}
 
 const SCHEMA_V3: &str = r#"
 ALTER TABLE messages ADD COLUMN to_display TEXT NOT NULL DEFAULT '';
@@ -266,20 +291,16 @@ fn folder_clause(folder: &Folder) -> (&'static str, Option<String>) {
 	}
 }
 
-/// Turns free text into an FTS5 prefix query: every word must match, quoted so
-/// user input can never be read as FTS syntax.
-pub fn fts_query(input: &str) -> Option<String> {
-	let terms: Vec<String> = input
+/// The words of a search as quoted FTS5 prefix terms (at most six). Each is matched on its own so
+/// one word may be in the subject and another in the body.
+pub fn fts_terms(input: &str) -> Vec<String> {
+	input
 		.split_whitespace()
 		.map(|word| word.replace('"', ""))
 		.filter(|word| !word.is_empty())
+		.take(6)
 		.map(|word| format!("\"{word}\"*"))
-		.collect();
-	if terms.is_empty() {
-		None
-	} else {
-		Some(terms.join(" "))
-	}
+		.collect()
 }
 
 impl Store {
@@ -484,6 +505,7 @@ impl Store {
 				"UPDATE mailboxes SET total_emails = ?3, unread_emails = ?4 WHERE account_id = ?1 AND id = ?2",
 				params![account_id, mailbox_id, total, unread],
 			)?;
+			keep_pending_unread(conn, account_id, Some(mailbox_id))?;
 			Ok(())
 		})
 	}
@@ -525,6 +547,7 @@ impl Store {
 				"DELETE FROM messages WHERE account_id = ?1 AND mailbox_id NOT IN (SELECT id FROM mailboxes WHERE account_id = ?1)",
 				params![account_id],
 			)?;
+			keep_pending_unread(&tx, account_id, None)?;
 			tx.commit()?;
 			Ok(())
 		})
@@ -582,6 +605,23 @@ impl Store {
 		})
 	}
 
+	/// Unread messages of a folder held locally, newest first.
+	pub fn unread_messages(&self, account_id: &str, folder: &Folder, limit: u32) -> Result<Vec<MessageSummary>> {
+		let (clause, param) = folder_clause(folder);
+		self.read(|conn| {
+			let sql = format!(
+				"SELECT {SUMMARY_COLUMNS} FROM messages WHERE account_id = ?1 AND {clause} AND seen = 0
+				 ORDER BY received_at DESC, id LIMIT {limit}"
+			);
+			let mut stmt = conn.prepare_cached(&sql)?;
+			let rows = match &param {
+				Some(value) => stmt.query_map(params![account_id, value], summary_from_row)?.collect::<rusqlite::Result<Vec<_>>>(),
+				None => stmt.query_map(params![account_id], summary_from_row)?.collect::<rusqlite::Result<Vec<_>>>(),
+			}?;
+			Ok(rows)
+		})
+	}
+
 	pub fn count(&self, account_id: &str, folder: &Folder, unread_only: bool) -> Result<u32> {
 		let (clause, param) = folder_clause(folder);
 		let unread = if unread_only { " AND seen = 0" } else { "" };
@@ -620,16 +660,30 @@ impl Store {
 		}
 	}
 
+	/// Full-text search over sender, subject, preview and the cached bodies. Every word must match
+	/// somewhere in a message; the words are matched separately, so they need not share a field.
 	pub fn search(&self, account_id: &str, query: &str, limit: u32) -> Result<Vec<MessageSummary>> {
-		let Some(fts) = fts_query(query) else { return Ok(vec![]) };
+		let terms = fts_terms(query);
+		if terms.is_empty() {
+			return Ok(vec![]);
+		}
 		self.read(|conn| {
-			let sql = format!(
-				"SELECT {SUMMARY_COLUMNS} FROM messages WHERE account_id = ?1
-				 AND pk IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?2)
-				 ORDER BY received_at DESC LIMIT ?3"
-			);
+			let mut sql = format!("SELECT {SUMMARY_COLUMNS} FROM messages WHERE account_id = ?1");
+			for index in 0..terms.len() {
+				let param = index + 2;
+				sql.push_str(&format!(
+					" AND pk IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?{param}
+					 UNION SELECT rowid FROM bodies_fts WHERE bodies_fts MATCH ?{param})"
+				));
+			}
+			sql.push_str(&format!(" ORDER BY received_at DESC LIMIT ?{}", terms.len() + 2));
 			let mut stmt = conn.prepare_cached(&sql)?;
-			let rows = stmt.query_map(params![account_id, fts, limit], summary_from_row)?;
+			let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(account_id.to_string())];
+			for term in &terms {
+				values.push(Box::new(term.clone()));
+			}
+			values.push(Box::new(limit));
+			let rows = stmt.query_map(rusqlite::params_from_iter(values.iter().map(|v| &**v)), summary_from_row)?;
 			Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 		})
 	}
@@ -875,8 +929,10 @@ impl Store {
 		let reply_to = serde_json::to_string(&body.reply_to)?;
 		let attachments = serde_json::to_string(&body.attachments)?;
 		let references = serde_json::to_string(&body.references)?;
+		let text = index_text(&body.html);
 		self.write(|conn| {
-			conn.execute(
+			let tx = conn.transaction()?;
+			tx.execute(
 				"INSERT INTO bodies (account_id, id, html, has_remote_content, to_json, cc_json, reply_to_json, attachments_json,
 				 	message_id, references_json, fetched_at)
 				 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -898,7 +954,40 @@ impl Store {
 					now()
 				],
 			)?;
+			tx.execute(
+				"DELETE FROM bodies_fts WHERE rowid = (SELECT pk FROM messages WHERE account_id = ?1 AND id = ?2)",
+				params![account_id, message_id],
+			)?;
+			tx.execute(
+				"INSERT INTO bodies_fts (rowid, text) SELECT pk, ?3 FROM messages WHERE account_id = ?1 AND id = ?2",
+				params![account_id, message_id, text],
+			)?;
+			tx.commit()?;
 			Ok(())
+		})
+	}
+
+	/// Whether the body of a message is cached.
+	pub fn has_body(&self, account_id: &str, message_id: &str) -> Result<bool> {
+		self.read(|conn| {
+			let mut stmt = conn.prepare_cached("SELECT 1 FROM bodies WHERE account_id = ?1 AND id = ?2")?;
+			Ok(stmt.exists(params![account_id, message_id])?)
+		})
+	}
+
+	/// The newest inbox messages whose body is not cached yet, newest first. Very large messages are
+	/// left for the first time they are opened.
+	pub fn ids_missing_body(&self, account_id: &str, limit: u32) -> Result<Vec<String>> {
+		self.read(|conn| {
+			let mut stmt = conn.prepare_cached(
+				"SELECT m.id FROM messages m
+				 WHERE m.account_id = ?1 AND m.size < 3000000
+				 	AND m.mailbox_id IN (SELECT id FROM mailboxes WHERE account_id = ?1 AND role = 'inbox')
+				 	AND NOT EXISTS (SELECT 1 FROM bodies b WHERE b.account_id = m.account_id AND b.id = m.id)
+				 ORDER BY m.received_at DESC LIMIT ?2",
+			)?;
+			let rows = stmt.query_map(params![account_id, limit], |row| row.get(0))?;
+			Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
 		})
 	}
 
@@ -1165,6 +1254,40 @@ impl Store {
 	}
 }
 
+/// The server's unread counts do not include a read or unread mark that is still waiting in the
+/// queue, so writing them as they are would undo it on screen until the queue has been sent and the
+/// next sync: the count of a mailbox the user just read from would go back up. This puts the
+/// pending marks back in. `only` limits it to one mailbox, for counts written one at a time.
+fn keep_pending_unread(conn: &Connection, account_id: &str, only: Option<&str>) -> Result<()> {
+	let payloads: Vec<String> = {
+		let mut stmt = conn.prepare("SELECT payload FROM actions WHERE account_id = ?1 AND kind = 'keywords'")?;
+		let rows = stmt.query_map(params![account_id], |row| row.get(0))?;
+		rows.collect::<rusqlite::Result<Vec<String>>>()?
+	};
+	for payload in payloads {
+		let Ok(action) = serde_json::from_str::<serde_json::Value>(&payload) else { continue };
+		if action["keyword"].as_str() != Some("$seen") {
+			continue;
+		}
+		let Some(value) = action["value"].as_bool() else { continue };
+		for id in action["ids"].as_array().into_iter().flatten().filter_map(|id| id.as_str()) {
+			let row: Option<(String, bool)> = conn
+				.query_row("SELECT mailbox_id, seen FROM messages WHERE account_id = ?1 AND id = ?2", params![account_id, id], |row| {
+					Ok((row.get(0)?, row.get(1)?))
+				})
+				.optional()?;
+			// Only a message that still shows the pending mark: a later action may have changed it.
+			let Some((mailbox, seen)) = row.filter(|(mailbox, seen)| *seen == value && only.is_none_or(|only| only == mailbox)) else { continue };
+			let _ = seen;
+			conn.execute(
+				"UPDATE mailboxes SET unread_emails = max(0, unread_emails + ?3) WHERE account_id = ?1 AND id = ?2",
+				params![account_id, mailbox, if value { -1 } else { 1 }],
+			)?;
+		}
+	}
+	Ok(())
+}
+
 fn migrate(conn: &Connection) -> Result<()> {
 	let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
 	if version < 1 {
@@ -1186,8 +1309,35 @@ fn migrate(conn: &Connection) -> Result<()> {
 		conn.execute_batch(&format!("BEGIN; {SCHEMA_V6} PRAGMA user_version = 6; COMMIT;"))?;
 	}
 	if version < 7 {
-		conn.execute_batch(&format!("BEGIN; {SCHEMA_V7} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
+		conn.execute_batch(&format!("BEGIN; {SCHEMA_V7} PRAGMA user_version = 7; COMMIT;"))?;
 	}
+	if version < 8 {
+		conn.execute_batch(&format!("BEGIN; {SCHEMA_V8} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
+		index_existing_bodies(conn)?;
+	}
+	Ok(())
+}
+
+/// Puts the bodies cached before `bodies_fts` existed into it.
+fn index_existing_bodies(conn: &Connection) -> Result<()> {
+	let rows: Vec<(i64, String)> = {
+		let mut stmt = conn.prepare(
+			"SELECT m.pk, b.html FROM bodies b JOIN messages m ON m.account_id = b.account_id AND m.id = b.id",
+		)?;
+		let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+		rows.collect::<rusqlite::Result<Vec<_>>>()?
+	};
+	if rows.is_empty() {
+		return Ok(());
+	}
+	conn.execute_batch("BEGIN")?;
+	{
+		let mut insert = conn.prepare("INSERT INTO bodies_fts (rowid, text) VALUES (?1, ?2)")?;
+		for (pk, html) in &rows {
+			insert.execute(params![pk, index_text(html)])?;
+		}
+	}
+	conn.execute_batch("COMMIT")?;
 	Ok(())
 }
 
@@ -1270,6 +1420,49 @@ mod tests {
 		assert_eq!(store.pending_actions("a").unwrap().len(), 1);
 		// Repeating the same change is a no-op and queues nothing.
 		assert!(store.apply_keyword("a", &["m1".into()], "$seen", true, "c2", "{}").unwrap().is_empty());
+	}
+
+	#[test]
+	fn search_finds_words_in_cached_bodies_and_forgets_them_with_the_message() {
+		let (_dir, store) = store();
+		store.upsert_messages("a", &[message("m1", "mb~inbox", 100), message("m2", "mb~inbox", 101)]).unwrap();
+		assert!(store.search("a", "zebra", 10).unwrap().is_empty());
+		let body = StoredBody {
+			html: "<p>The <b>zebra</b> crossing opens Tuesday</p>".into(),
+			has_remote_content: false,
+			to: vec![],
+			cc: vec![],
+			reply_to: vec![],
+			attachments: vec![],
+			message_id: None,
+			references: vec![],
+		};
+		store.save_body("a", "m1", &body).unwrap();
+		assert!(store.has_body("a", "m1").unwrap());
+		assert!(!store.has_body("a", "m2").unwrap());
+		assert_eq!(store.ids_missing_body("a", 10).unwrap(), ["m2"]);
+		// One word from the body, one from the subject.
+		let found = store.search("a", "zebra subject", 10).unwrap();
+		assert_eq!(found.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["m1"]);
+		store.remove_messages("a", &["m1".into()]).unwrap();
+		assert!(store.search("a", "zebra", 10).unwrap().is_empty());
+	}
+
+	#[test]
+	fn server_counts_keep_a_read_mark_that_is_still_queued() {
+		let (_dir, store) = store();
+		store.upsert_messages("a", &[message("m1", "mb~inbox", 1)]).unwrap();
+		let payload = serde_json::to_string(&crate::actions::KeywordAction { ids: vec!["m1".into()], keyword: "$seen".into(), value: true }).unwrap();
+		store.apply_keyword("a", &["m1".into()], "$seen", true, "c1", &payload).unwrap();
+		let inbox = Folder::Mailbox { id: "mb~inbox".into() };
+		assert_eq!(store.server_unread("a", &inbox).unwrap(), 2);
+		// A sync reads the server's count before the queue has told it about the read message.
+		store.set_mailbox_counts("a", "mb~inbox", 10, 3).unwrap();
+		assert_eq!(store.server_unread("a", &inbox).unwrap(), 2);
+		// Once the action is sent, the server's count is the whole story.
+		store.complete_action(store.pending_actions("a").unwrap()[0].seq).unwrap();
+		store.set_mailbox_counts("a", "mb~inbox", 10, 2).unwrap();
+		assert_eq!(store.server_unread("a", &inbox).unwrap(), 2);
 	}
 
 	#[test]
