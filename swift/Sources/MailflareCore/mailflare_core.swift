@@ -1013,6 +1013,13 @@ public protocol MailCoreProtocol: AnyObject, Sendable {
     func downloadAttachment(accountId: String, attachment: Attachment) async throws  -> String
     
     /**
+     * Writes whole messages as received into `directory`, for export. IMAP accounts ask for many
+     * in one request. The result has one entry per id, in order: the file's path, or None when
+     * the server would not give that message. Nothing is cached; the files are the caller's.
+     */
+    func downloadRawMessages(accountId: String, messageIds: [String], directory: String) async throws  -> [String?]
+    
+    /**
      * A stored draft, reopened for editing. Saving or sending replaces it.
      */
     func draftTemplate(accountId: String, messageId: String) async throws  -> ComposeTemplate
@@ -1425,6 +1432,28 @@ open func downloadAttachment(accountId: String, attachment: Attachment)async thr
             completeFunc: ffi_mailflare_core_rust_future_complete_rust_buffer,
             freeFunc: ffi_mailflare_core_rust_future_free_rust_buffer,
             liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+    /**
+     * Writes whole messages as received into `directory`, for export. IMAP accounts ask for many
+     * in one request. The result has one entry per id, in order: the file's path, or None when
+     * the server would not give that message. Nothing is cached; the files are the caller's.
+     */
+open func downloadRawMessages(accountId: String, messageIds: [String], directory: String)async throws  -> [String?]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_mailflare_core_fn_method_mailcore_download_raw_messages(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(accountId),FfiConverterSequenceString.lower(messageIds),FfiConverterString.lower(directory)
+                )
+            },
+            pollFunc: ffi_mailflare_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_mailflare_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_mailflare_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceOptionString.lift,
             errorHandler: FfiConverterTypeCoreError_lift
         )
 }
@@ -5103,6 +5132,31 @@ fileprivate struct FfiConverterSequenceTypeOutgoingAttachment: FfiConverterRustB
         return seq
     }
 }
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceOptionString: FfiConverterRustBuffer {
+    typealias SwiftType = [String?]
+
+    public static func write(_ value: [String?], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterOptionString.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String?] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [String?]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterOptionString.read(from: &buf))
+        }
+        return seq
+    }
+}
 private let UNIFFI_RUST_FUTURE_POLL_READY: Int8 = 0
 private let UNIFFI_RUST_FUTURE_POLL_MAYBE_READY: Int8 = 1
 
@@ -5233,6 +5287,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mailflare_core_checksum_method_mailcore_download_attachment() != 38929) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mailflare_core_checksum_method_mailcore_download_raw_messages() != 23394) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mailflare_core_checksum_method_mailcore_draft_template() != 26548) {

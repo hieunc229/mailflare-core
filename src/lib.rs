@@ -1200,6 +1200,39 @@ impl MailCore {
 		.await
 	}
 
+	/// Writes whole messages as received into `directory`, for export. IMAP accounts ask for many
+	/// in one request. The result has one entry per id, in order: the file's path, or None when
+	/// the server would not give that message. Nothing is cached; the files are the caller's.
+	pub async fn download_raw_messages(&self, account_id: String, message_ids: Vec<String>, directory: String) -> Result<Vec<Option<String>>> {
+		self.run(move |inner| async move {
+			let directory = PathBuf::from(directory);
+			let storage = |e: std::io::Error| CoreError::Storage { message: e.to_string() };
+			std::fs::create_dir_all(&directory).map_err(storage)?;
+			let mut paths = vec![None; message_ids.len()];
+			let mut save = |index: usize, bytes: &[u8]| -> Result<()> {
+				let path = directory.join(format!("{index}.eml"));
+				std::fs::write(&path, bytes).map_err(storage)?;
+				paths[index] = Some(path.to_string_lossy().into_owned());
+				Ok(())
+			};
+			if inner.is_imap(&account_id)? {
+				imap::sync::fetch_raw_many(&inner.imap_context(&account_id).await?, &message_ids, &mut save).await?;
+			} else {
+				let ctx = inner.context(&account_id)?;
+				for (index, id) in message_ids.iter().enumerate() {
+					match ctx.download(&format!("msg~{id}"), "message.eml", "message/rfc822").await {
+						Ok(bytes) => save(index, &bytes)?,
+						// A lost connection or sign-in stops the run; one bad message does not.
+						Err(error @ (CoreError::Network { .. } | CoreError::Auth { .. })) => return Err(error),
+						Err(_) => {}
+					}
+				}
+			}
+			Ok(paths)
+		})
+		.await
+	}
+
 	/// Downloads an attachment into the core's cache and returns the file
 	/// path. A cached file is returned without the network.
 	pub async fn download_attachment(&self, account_id: String, attachment: Attachment) -> Result<String> {

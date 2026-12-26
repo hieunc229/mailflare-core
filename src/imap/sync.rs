@@ -7,7 +7,7 @@
 //! is not tracked, so a server that renumbers a folder needs the account added
 //! again.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use async_imap::types::{Flag, NameAttribute};
 use futures::TryStreamExt;
@@ -744,6 +744,57 @@ pub async fn fetch_raw(ctx: &ImapContext<'_>, id: &str) -> Result<Vec<u8>> {
 	found?.ok_or_else(gone)
 }
 
+/// The raw messages for `ids`, several per request. Each is handed to `save` with its index in
+/// `ids` as it arrives; ids the server no longer has are never handed over.
+pub async fn fetch_raw_many(ctx: &ImapContext<'_>, ids: &[String], save: &mut (dyn FnMut(usize, &[u8]) -> Result<()> + Send)) -> Result<()> {
+	if let Some(mut pooled) = ctx.pool.and_then(|pool| pool.take(&ctx.account_id)) {
+		// A pooled connection may have gone stale; a fresh one below then starts over.
+		if fetch_raw_many_on(&mut pooled, ids, save).await.is_ok() {
+			if let Some(pool) = ctx.pool {
+				pool.put(&ctx.account_id, pooled);
+			}
+			return Ok(());
+		}
+	}
+	let mut session = ctx.connect().await?;
+	let result = fetch_raw_many_on(&mut session, ids, save).await;
+	match (&result, ctx.pool) {
+		(Ok(()), Some(pool)) => pool.put(&ctx.account_id, session),
+		_ => {
+			let _ = session.logout().await;
+		}
+	}
+	result
+}
+
+async fn fetch_raw_many_on(session: &mut ImapSession, ids: &[String], save: &mut (dyn FnMut(usize, &[u8]) -> Result<()> + Send)) -> Result<()> {
+	for (mailbox, wanted) in by_folder(ids) {
+		let Some(path) = mailbox_path(mailbox) else { continue };
+		with_timeout(session.select(path)).await?.map_err(CoreError::from)?;
+		let set = wanted.keys().map(u32::to_string).collect::<Vec<_>>().join(",");
+		let mut stream = with_timeout(session.uid_fetch(&set, "(UID BODY.PEEK[])")).await?.map_err(CoreError::from)?;
+		// The time limit is per message, so a request for many large ones is not cut off.
+		while let Some(fetch) = with_timeout(stream.try_next()).await?.map_err(CoreError::from)? {
+			let (Some(uid), Some(raw)) = (fetch.uid, fetch.body()) else { continue };
+			if let Some(&index) = wanted.get(&uid) {
+				save(index, raw)?;
+			}
+		}
+	}
+	Ok(())
+}
+
+/// Message ids grouped by folder: each UID with the id's index in `ids`. Unreadable ids are left out.
+fn by_folder(ids: &[String]) -> BTreeMap<&str, BTreeMap<u32, usize>> {
+	let mut folders: BTreeMap<&str, BTreeMap<u32, usize>> = BTreeMap::new();
+	for (index, id) in ids.iter().enumerate() {
+		if let Some((mailbox, uid)) = split_message_id(id) {
+			folders.entry(mailbox).or_default().insert(uid, index);
+		}
+	}
+	folders
+}
+
 /// Fetches and caches the bodies of `ids` ahead of being opened, a few at a time on one connection.
 /// Returns the ids that were stored.
 pub async fn prefetch_bodies(ctx: &ImapContext<'_>, ids: &[String]) -> Result<Vec<String>> {
@@ -935,6 +986,15 @@ mod tests {
 		let row = parse_summary("m/INBOX", 1, &[], 0, 0, bytes);
 		assert_eq!((row.from_email.as_str(), row.subject.as_str()), ("no-reply@google.com", "Review your settings"));
 		assert_eq!(row.preview, "Hello");
+	}
+
+	#[test]
+	fn ids_group_by_folder_and_keep_their_place() {
+		let ids = vec![message_id("m/INBOX", 7), "nonsense".to_string(), message_id("m/Sent", 7), message_id("m/INBOX", 3)];
+		let folders = by_folder(&ids);
+		assert_eq!(folders.len(), 2);
+		assert_eq!(folders["m/INBOX"].iter().collect::<Vec<_>>(), vec![(&3, &3), (&7, &0)]);
+		assert_eq!(folders["m/Sent"][&7], 2);
 	}
 
 	#[test]
