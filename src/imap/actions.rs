@@ -162,7 +162,7 @@ async fn append(session: &mut ImapSession, path: &str, flags: &str, bytes: &[u8]
 
 async fn send_or_save(
 	ctx: &ImapContext<'_>,
-	session: &mut ImapSession,
+	mut session: Option<&mut ImapSession>,
 	action: &PendingAction,
 	report: &mut FlushReport,
 ) -> Result<Outcome> {
@@ -195,6 +195,9 @@ async fn send_or_save(
 	let raw = message.formatted();
 
 	if !payload.send {
+		let Some(session) = session else {
+			return Ok(Outcome::Failed("This account only sends mail, so it has nowhere to keep drafts.".into()));
+		};
 		let Some((_, drafts)) = role_mailbox(ctx, "drafts")? else {
 			return Ok(Outcome::Failed("This account has no Drafts folder.".into()));
 		};
@@ -217,13 +220,16 @@ async fn send_or_save(
 	}
 	report.sent.push(payload.message.subject.clone());
 	report.needs_sync = true;
-	// Best effort from here on: the message is already out.
-	if !files_sent_mail(&ctx.config.outgoing.host) {
-		if let Ok(Some((_, sent))) = role_mailbox(ctx, "sent") {
-			let _ = append(session, &sent, "(\\Seen)", &raw).await;
+	// Best effort from here on: the message is already out. An account that only sends has no
+	// server to file the copy on.
+	if let Some(session) = session.as_deref_mut() {
+		if !files_sent_mail(&ctx.config.outgoing.host) {
+			if let Ok(Some((_, sent))) = role_mailbox(ctx, "sent") {
+				let _ = append(session, &sent, "(\\Seen)", &raw).await;
+			}
 		}
+		let _ = delete_replaced(session, &payload).await;
 	}
-	let _ = delete_replaced(session, &payload).await;
 	Ok(Outcome::Done)
 }
 
@@ -245,14 +251,16 @@ pub async fn flush(ctx: &ImapContext<'_>, data_dir: &Path) -> Result<FlushReport
 	if pending.is_empty() {
 		return Ok(report);
 	}
-	let mut session = ctx.connect().await?;
+	let mut session = if ctx.config.receives() { Some(ctx.connect().await?) } else { None };
 	for action in pending {
 		let outgoing = matches!(action.kind.as_str(), "send" | "draft");
-		let result = match action.kind.as_str() {
-			"keywords" => keywords(ctx, &mut session, &action).await,
-			"move" => moves(ctx, &mut session, &action).await,
-			"destroy" => destroy(ctx, &mut session, &action).await,
-			"send" | "draft" => send_or_save(ctx, &mut session, &action, &mut report).await,
+		let result = match (action.kind.as_str(), session.as_mut()) {
+			("keywords", Some(session)) => keywords(ctx, session, &action).await,
+			("move", Some(session)) => moves(ctx, session, &action).await,
+			("destroy", Some(session)) => destroy(ctx, session, &action).await,
+			("send" | "draft", session) => send_or_save(ctx, session, &action, &mut report).await,
+			// Nothing on a server to change.
+			("keywords" | "move" | "destroy", None) => Ok(Outcome::Done),
 			_ => Ok(Outcome::Failed("Unknown action".into())),
 		};
 		match result {
@@ -270,7 +278,9 @@ pub async fn flush(ctx: &ImapContext<'_>, data_dir: &Path) -> Result<FlushReport
 				report.outbox_changed |= outgoing;
 			}
 			Err(error) if is_transient(&error) => {
-				let _ = session.logout().await;
+				if let Some(mut session) = session {
+					let _ = session.logout().await;
+				}
 				return Err(error);
 			}
 			Err(error) => {
@@ -279,6 +289,8 @@ pub async fn flush(ctx: &ImapContext<'_>, data_dir: &Path) -> Result<FlushReport
 			}
 		}
 	}
-	let _ = session.logout().await;
+	if let Some(mut session) = session {
+		let _ = session.logout().await;
+	}
 	Ok(report)
 }

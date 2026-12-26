@@ -1056,6 +1056,11 @@ public protocol MailCoreProtocol: AnyObject, Sendable {
      */
     func loadMessage(accountId: String, messageId: String) async throws  -> MessageDetail
     
+    /**
+     * Whether the account receives mail, sends it, or both.
+     */
+    func mailSupport(accountId: String) throws  -> MailSupport
+    
     func mailboxes(accountId: String) throws  -> [Mailbox]
     
     /**
@@ -1152,7 +1157,8 @@ public protocol MailCoreProtocol: AnyObject, Sendable {
     /**
      * Signs in to an IMAP account with an app password: checks the login on the
      * incoming and the outgoing server, then stores the account. Mail arrives
-     * with the first sync.
+     * with the first sync. One of the two may be left out (an empty host) for an
+     * account that only sends or only receives.
      */
     func signInImap(email: String, password: String, config: MailServerConfig) async throws  -> Account
     
@@ -1180,6 +1186,7 @@ public protocol MailCoreProtocol: AnyObject, Sendable {
     /**
      * Keeps an IMAP account's inbox up to date as mail arrives (IMAP IDLE), announcing it with the
      * usual events. Returns whether the account can be pushed; JMAP accounts cannot, and are polled.
+     * An account that only sends has no inbox to watch.
      */
     func startPush(accountId: String)  -> Bool
     
@@ -1572,6 +1579,17 @@ open func loadMessage(accountId: String, messageId: String)async throws  -> Mess
         )
 }
     
+    /**
+     * Whether the account receives mail, sends it, or both.
+     */
+open func mailSupport(accountId: String)throws  -> MailSupport  {
+    return try  FfiConverterTypeMailSupport_lift(try rustCallWithError(FfiConverterTypeCoreError_lift) {
+    uniffi_mailflare_core_fn_method_mailcore_mail_support(self.uniffiClonePointer(),
+        FfiConverterString.lower(accountId),$0
+    )
+})
+}
+    
 open func mailboxes(accountId: String)throws  -> [Mailbox]  {
     return try  FfiConverterSequenceTypeMailbox.lift(try rustCallWithError(FfiConverterTypeCoreError_lift) {
     uniffi_mailflare_core_fn_method_mailcore_mailboxes(self.uniffiClonePointer(),
@@ -1851,7 +1869,8 @@ open func signIn(email: String, appPassword: String, serverUrl: String?)async th
     /**
      * Signs in to an IMAP account with an app password: checks the login on the
      * incoming and the outgoing server, then stores the account. Mail arrives
-     * with the first sync.
+     * with the first sync. One of the two may be left out (an empty host) for an
+     * account that only sends or only receives.
      */
 open func signInImap(email: String, password: String, config: MailServerConfig)async throws  -> Account  {
     return
@@ -1929,6 +1948,7 @@ open func signOut(accountId: String)throws   {try rustCallWithError(FfiConverter
     /**
      * Keeps an IMAP account's inbox up to date as mail arrives (IMAP IDLE), announcing it with the
      * usual events. Returns whether the account can be pushed; JMAP accounts cannot, and are polled.
+     * An account that only sends has no inbox to watch.
      */
 open func startPush(accountId: String) -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
@@ -2767,6 +2787,8 @@ public func FfiConverterTypeMailEndpoint_lower(_ value: MailEndpoint) -> RustBuf
 
 /**
  * Where an IMAP account reads and sends mail, and the login name for both.
+ * An endpoint with an empty host is off: without `incoming` the account only
+ * sends, without `outgoing` it only receives.
  */
 public struct MailServerConfig {
     public var incoming: MailEndpoint
@@ -2843,6 +2865,79 @@ public func FfiConverterTypeMailServerConfig_lift(_ buf: RustBuffer) throws -> M
 #endif
 public func FfiConverterTypeMailServerConfig_lower(_ value: MailServerConfig) -> RustBuffer {
     return FfiConverterTypeMailServerConfig.lower(value)
+}
+
+
+/**
+ * Which directions an account's mail goes.
+ */
+public struct MailSupport {
+    public var receives: Bool
+    public var sends: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(receives: Bool, sends: Bool) {
+        self.receives = receives
+        self.sends = sends
+    }
+}
+
+#if compiler(>=6)
+extension MailSupport: Sendable {}
+#endif
+
+
+extension MailSupport: Equatable, Hashable {
+    public static func ==(lhs: MailSupport, rhs: MailSupport) -> Bool {
+        if lhs.receives != rhs.receives {
+            return false
+        }
+        if lhs.sends != rhs.sends {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(receives)
+        hasher.combine(sends)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMailSupport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MailSupport {
+        return
+            try MailSupport(
+                receives: FfiConverterBool.read(from: &buf), 
+                sends: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MailSupport, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.receives, into: &buf)
+        FfiConverterBool.write(value.sends, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMailSupport_lift(_ buf: RustBuffer) throws -> MailSupport {
+    return try FfiConverterTypeMailSupport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMailSupport_lower(_ value: MailSupport) -> RustBuffer {
+    return FfiConverterTypeMailSupport.lower(value)
 }
 
 
@@ -5313,6 +5408,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mailflare_core_checksum_method_mailcore_load_message() != 53793) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_mailflare_core_checksum_method_mailcore_mail_support() != 43834) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_mailflare_core_checksum_method_mailcore_mailboxes() != 14031) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -5376,7 +5474,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mailflare_core_checksum_method_mailcore_sign_in() != 45279) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_mailflare_core_checksum_method_mailcore_sign_in_imap() != 5086) {
+    if (uniffi_mailflare_core_checksum_method_mailcore_sign_in_imap() != 16428) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mailflare_core_checksum_method_mailcore_sign_in_oauth() != 61690) {
@@ -5388,7 +5486,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mailflare_core_checksum_method_mailcore_sign_out() != 34644) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_mailflare_core_checksum_method_mailcore_start_push() != 32459) {
+    if (uniffi_mailflare_core_checksum_method_mailcore_start_push() != 35409) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mailflare_core_checksum_method_mailcore_stop_push() != 34940) {

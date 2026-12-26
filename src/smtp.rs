@@ -61,6 +61,9 @@ pub fn build_message(identity: &Identity, message: &OutgoingMessage, attachments
 }
 
 fn transport(config: &MailServerConfig, auth: &Auth) -> Result<AsyncSmtpTransport<Tokio1Executor>> {
+	if !config.sends() {
+		return Err(CoreError::invalid("This account only receives mail."));
+	}
 	let endpoint = &config.outgoing;
 	require_encryption(endpoint)?;
 	let (credentials, mechanisms) = match auth {

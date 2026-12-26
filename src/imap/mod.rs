@@ -142,6 +142,9 @@ pub fn server_name(host: &str) -> Result<ServerName<'static>> {
 
 /// Connects, secures the channel and logs in.
 pub async fn connect(config: &MailServerConfig, auth: &Auth) -> Result<ImapSession> {
+	if !config.receives() {
+		return Err(CoreError::invalid("This account only sends mail."));
+	}
 	let endpoint = &config.incoming;
 	let tcp = tcp_connect(endpoint).await?;
 	let mut client = match endpoint.security {

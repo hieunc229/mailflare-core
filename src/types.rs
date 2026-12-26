@@ -224,9 +224,28 @@ pub struct MailEndpoint {
 }
 
 /// Where an IMAP account reads and sends mail, and the login name for both.
+/// An endpoint with an empty host is off: without `incoming` the account only
+/// sends, without `outgoing` it only receives.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, uniffi::Record)]
 pub struct MailServerConfig {
 	pub incoming: MailEndpoint,
 	pub outgoing: MailEndpoint,
 	pub username: String,
+}
+
+impl MailServerConfig {
+	pub fn receives(&self) -> bool {
+		!self.incoming.host.trim().is_empty()
+	}
+
+	pub fn sends(&self) -> bool {
+		!self.outgoing.host.trim().is_empty()
+	}
+}
+
+/// Which directions an account's mail goes.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MailSupport {
+	pub receives: bool,
+	pub sends: bool,
 }

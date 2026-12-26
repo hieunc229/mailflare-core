@@ -147,7 +147,16 @@ impl Inner {
 		Ok(renewed.access_token)
 	}
 
-	/// Checks the login on both servers, then stores the account.
+	/// Which directions the account's mail goes. Only an IMAP account can have one of its servers off.
+	fn mail_support(&self, account_id: &str) -> Result<MailSupport> {
+		if !self.is_imap(account_id)? {
+			return Ok(MailSupport { receives: true, sends: true });
+		}
+		let (_, config) = self.store.mail_config(account_id)?;
+		Ok(MailSupport { receives: config.receives(), sends: config.sends() })
+	}
+
+	/// Checks the login on each server the account uses, then stores the account.
 	async fn add_imap_account(
 		&self,
 		email: &str,
@@ -156,10 +165,14 @@ impl Inner {
 		stored_secret: String,
 		auth_kind: &str,
 	) -> Result<Account> {
-		let mut session = imap::connect(&config, &auth).await?;
-		let _ = session.logout().await;
-		smtp::verify(&config, &auth).await?;
-		let server = format!("imap://{}", config.incoming.host);
+		if config.receives() {
+			let mut session = imap::connect(&config, &auth).await?;
+			let _ = session.logout().await;
+		}
+		if config.sends() {
+			smtp::verify(&config, &auth).await?;
+		}
+		let server = if config.receives() { format!("imap://{}", config.incoming.host) } else { format!("smtp://{}", config.outgoing.host) };
 		let id = self.store.find_account_id(email, &server)?.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 		if !self.credentials.save(id.clone(), stored_secret) {
 			return Err(CoreError::Storage { message: "Couldn't save the credentials to the keychain".into() });
@@ -175,8 +188,13 @@ impl Inner {
 		let ctx = self.imap_context(account_id).await?;
 		self.emit(CoreEvent::SyncStarted { account_id: account_id.to_string() });
 		let result = async {
-			if let Ok(report) = imap::actions::flush(&ctx, &self.data_dir).await {
-				self.report(account_id, &report);
+			let flushed = imap::actions::flush(&ctx, &self.data_dir).await;
+			if let Ok(report) = &flushed {
+				self.report(account_id, report);
+			}
+			// Nothing to read: the queued sends were the whole sync, so their failure is its failure.
+			if !ctx.config.receives() {
+				return flushed.map(|_| ());
 			}
 			let mut session = ctx.connect().await?;
 			let mailboxes = imap::sync::sync_mailboxes(&ctx, &mut session).await?;
@@ -588,15 +606,16 @@ impl MailCore {
 
 	/// Signs in to an IMAP account with an app password: checks the login on the
 	/// incoming and the outgoing server, then stores the account. Mail arrives
-	/// with the first sync.
+	/// with the first sync. One of the two may be left out (an empty host) for an
+	/// account that only sends or only receives.
 	pub async fn sign_in_imap(&self, email: String, password: String, config: MailServerConfig) -> Result<Account> {
 		self.run(move |inner| async move {
 			let email = email.trim().to_string();
 			if email.is_empty() || password.is_empty() {
 				return Err(CoreError::invalid("Enter your email and password"));
 			}
-			if config.incoming.host.trim().is_empty() || config.outgoing.host.trim().is_empty() {
-				return Err(CoreError::invalid("Enter the incoming and outgoing server"));
+			if !config.receives() && !config.sends() {
+				return Err(CoreError::invalid("Enter an incoming or outgoing server"));
 			}
 			let config = MailServerConfig {
 				incoming: MailEndpoint { host: config.incoming.host.trim().to_string(), ..config.incoming },
@@ -771,7 +790,16 @@ impl MailCore {
 			return Ok(folders::support(false, ""));
 		}
 		let (_, config) = self.inner.store.mail_config(&account_id)?;
-		Ok(folders::support(true, &config.incoming.host))
+		let support = folders::support(true, &config.incoming.host);
+		if !config.receives() {
+			return Ok(folders::FolderSupport { can_create: false, can_rename: false, can_delete: false, ..support });
+		}
+		Ok(support)
+	}
+
+	/// Whether the account receives mail, sends it, or both.
+	pub fn mail_support(&self, account_id: String) -> Result<MailSupport> {
+		self.inner.mail_support(&account_id)
 	}
 
 	/// Creates a folder under `parent_id` (an account's top-level mailbox when None), then re-reads the list.
@@ -901,8 +929,9 @@ impl MailCore {
 
 	/// Keeps an IMAP account's inbox up to date as mail arrives (IMAP IDLE), announcing it with the
 	/// usual events. Returns whether the account can be pushed; JMAP accounts cannot, and are polled.
+	/// An account that only sends has no inbox to watch.
 	pub fn start_push(&self, account_id: String) -> bool {
-		if !self.inner.is_imap(&account_id).unwrap_or(false) {
+		if !self.inner.is_imap(&account_id).unwrap_or(false) || !self.inner.mail_support(&account_id).is_ok_and(|s| s.receives) {
 			return false;
 		}
 		let mut watchers = self.inner.push.lock().unwrap_or_else(|e| e.into_inner());
@@ -1032,6 +1061,13 @@ impl MailCore {
 		}
 		if !self.inner.store.identities(&account_id)?.iter().any(|i| i.id == message.identity_id) {
 			return Err(CoreError::invalid("Choose an address to send from"));
+		}
+		let support = self.inner.mail_support(&account_id)?;
+		if send && !support.sends {
+			return Err(CoreError::invalid("This account only receives mail."));
+		}
+		if !send && !support.receives {
+			return Err(CoreError::invalid("This account only sends mail, so it has nowhere to keep drafts."));
 		}
 		let client_id = uuid::Uuid::new_v4().to_string();
 		// Own a copy of every local file, so the app's temporary files can go.
@@ -1269,5 +1305,183 @@ impl MailCore {
 			Ok(path.to_string_lossy().into_owned())
 		})
 		.await
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::io::{BufRead, BufReader, Write};
+	use std::net::TcpListener;
+
+	#[derive(Default)]
+	struct Memory(Mutex<HashMap<String, String>>);
+
+	impl CredentialStore for Memory {
+		fn load(&self, account_id: String) -> Option<String> {
+			self.0.lock().unwrap().get(&account_id).cloned()
+		}
+		fn save(&self, account_id: String, secret: String) -> bool {
+			self.0.lock().unwrap().insert(account_id, secret);
+			true
+		}
+		fn delete(&self, account_id: String) {
+			self.0.lock().unwrap().remove(&account_id);
+		}
+	}
+
+	/// A line-based server on this machine. `answer` gets each line and returns the reply; every line is recorded.
+	fn serve(greeting: &'static str, answer: fn(&str) -> String) -> (u16, Arc<Mutex<Vec<String>>>) {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let seen = Arc::new(Mutex::new(Vec::new()));
+		let log = seen.clone();
+		std::thread::spawn(move || {
+			for socket in listener.incoming().flatten() {
+				let log = log.clone();
+				std::thread::spawn(move || {
+					let mut write = socket.try_clone().unwrap();
+					write.write_all(greeting.as_bytes()).unwrap();
+					for line in BufReader::new(socket).lines().map_while(|l| l.ok()) {
+						let reply = answer(&line);
+						log.lock().unwrap().push(line);
+						if write.write_all(reply.as_bytes()).is_err() {
+							return;
+						}
+					}
+				});
+			}
+		});
+		(port, seen)
+	}
+
+	fn smtp_server() -> (u16, Arc<Mutex<Vec<String>>>) {
+		serve("220 ready\r\n", |line| {
+			match line.split([' ', ':']).next().unwrap_or_default() {
+				"EHLO" => "250-fake\r\n250 AUTH PLAIN LOGIN\r\n",
+				"AUTH" => "235 ok\r\n",
+				"MAIL" | "RCPT" | "NOOP" | "RSET" => "250 ok\r\n",
+				"DATA" => "354 go on\r\n",
+				"." => "250 queued\r\n",
+				"QUIT" => "221 bye\r\n",
+				_ => "", // the message itself
+			}
+			.to_string()
+		})
+	}
+
+	fn imap_server() -> (u16, Arc<Mutex<Vec<String>>>) {
+		serve("* OK ready\r\n", |line| {
+			let mut words = line.split(' ');
+			let tag = words.next().unwrap_or_default();
+			let data = match words.next().unwrap_or_default() {
+				"LIST" => "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n",
+				"STATUS" => "* STATUS \"INBOX\" (MESSAGES 0 UNSEEN 0)\r\n",
+				"SELECT" | "EXAMINE" => "* FLAGS (\\Seen)\r\n* 0 EXISTS\r\n* 0 RECENT\r\n",
+				"CAPABILITY" => "* CAPABILITY IMAP4rev1\r\n",
+				"LOGOUT" => "* BYE\r\n",
+				_ => "",
+			};
+			format!("{data}{tag} OK done\r\n")
+		})
+	}
+
+	fn endpoint(port: Option<u16>) -> MailEndpoint {
+		MailEndpoint {
+			host: if port.is_some() { "127.0.0.1".into() } else { String::new() },
+			port: port.unwrap_or(0),
+			security: TransportSecurity::None,
+		}
+	}
+
+	fn config(incoming: Option<u16>, outgoing: Option<u16>) -> MailServerConfig {
+		MailServerConfig { incoming: endpoint(incoming), outgoing: endpoint(outgoing), username: String::new() }
+	}
+
+	fn core() -> (tempfile::TempDir, Arc<MailCore>) {
+		let dir = tempfile::tempdir().unwrap();
+		let core = MailCore::new(dir.path().to_string_lossy().into(), Arc::new(Memory::default())).unwrap();
+		(dir, core)
+	}
+
+	fn message(core: &MailCore, account: &Account) -> OutgoingMessage {
+		OutgoingMessage {
+			identity_id: core.identities(account.id.clone()).unwrap()[0].id.clone(),
+			to: vec![EmailAddress { name: None, email: "you@example.com".into() }],
+			cc: vec![],
+			bcc: vec![],
+			subject: "One way".into(),
+			html: "<p>Hello</p>".into(),
+			in_reply_to: None,
+			references: vec![],
+			attachments: vec![],
+			replaces_draft_id: None,
+		}
+	}
+
+	fn wait<T>(future: impl std::future::Future<Output = T>) -> T {
+		tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+	}
+
+	#[test]
+	fn an_account_without_an_incoming_server_only_sends() {
+		let (_dir, core) = core();
+		let (port, seen) = smtp_server();
+		let account = wait(core.sign_in_imap("me@example.com".into(), "secret".into(), config(None, Some(port)))).unwrap();
+		assert_eq!(account.server_url, "smtp://127.0.0.1");
+		assert_eq!(core.mail_support(account.id.clone()).unwrap(), MailSupport { receives: false, sends: true });
+		assert!(!core.folder_support(account.id.clone()).unwrap().can_create);
+		assert!(!core.start_push(account.id.clone()));
+
+		wait(core.sync(account.id.clone())).unwrap();
+		wait(core.sync_quick(account.id.clone())).unwrap();
+		assert!(core.mailboxes(account.id.clone()).unwrap().is_empty());
+
+		assert!(matches!(core.save_draft(account.id.clone(), message(&core, &account)), Err(CoreError::InvalidInput { .. })));
+		core.send(account.id.clone(), message(&core, &account)).unwrap();
+		for _ in 0..100 {
+			if core.outbox(account.id.clone()).unwrap().is_empty() {
+				break;
+			}
+			std::thread::sleep(Duration::from_millis(50));
+		}
+		assert!(core.outbox(account.id.clone()).unwrap().is_empty());
+		let sent = seen.lock().unwrap();
+		assert_eq!(sent.iter().filter(|l| l.starts_with("DATA")).count(), 1);
+		assert!(sent.iter().any(|l| l == "Subject: One way"));
+	}
+
+	#[test]
+	fn an_account_without_an_outgoing_server_only_receives() {
+		let (_dir, core) = core();
+		let (port, seen) = imap_server();
+		let account = wait(core.sign_in_imap("me@example.com".into(), "secret".into(), config(Some(port), None))).unwrap();
+		assert_eq!(account.server_url, "imap://127.0.0.1");
+		assert_eq!(core.mail_support(account.id.clone()).unwrap(), MailSupport { receives: true, sends: false });
+		assert!(core.folder_support(account.id.clone()).unwrap().can_create);
+		assert!(seen.lock().unwrap().iter().any(|l| l.contains("LOGIN")));
+
+		wait(core.sync(account.id.clone())).unwrap();
+		assert!(core.mailboxes(account.id.clone()).unwrap().iter().any(|m| m.role.as_deref() == Some("inbox")));
+		assert!(matches!(core.send(account.id.clone(), message(&core, &account)), Err(CoreError::InvalidInput { .. })));
+		assert!(core.outbox(account.id).unwrap().is_empty());
+	}
+
+	#[test]
+	fn an_account_needs_at_least_one_server() {
+		let (_dir, core) = core();
+		let result = wait(core.sign_in_imap("me@example.com".into(), "secret".into(), config(None, None)));
+		assert!(matches!(result, Err(CoreError::InvalidInput { .. })));
+		assert!(core.accounts().unwrap().is_empty());
+	}
+
+	#[test]
+	fn an_account_with_both_servers_checks_both() {
+		let (_dir, core) = core();
+		let ((incoming, imap), (outgoing, smtp)) = (imap_server(), smtp_server());
+		let account = wait(core.sign_in_imap("me@example.com".into(), "secret".into(), config(Some(incoming), Some(outgoing)))).unwrap();
+		assert_eq!(core.mail_support(account.id).unwrap(), MailSupport { receives: true, sends: true });
+		assert!(imap.lock().unwrap().iter().any(|l| l.contains("LOGIN")));
+		assert!(smtp.lock().unwrap().iter().any(|l| l.starts_with("AUTH")));
 	}
 }
